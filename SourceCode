@@ -1,0 +1,1854 @@
+import os
+import re
+import gc
+import cv2
+import json
+import math
+import yaml
+import glob
+import shutil
+import random
+import warnings
+import xml.etree.ElementTree as ET
+
+from pathlib import Path
+from dataclasses import dataclass
+from collections import defaultdict, Counter
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from PIL import Image
+from tqdm.auto import tqdm
+
+import torch
+from sklearn.model_selection import train_test_split
+
+from ultralytics import YOLO
+
+try:
+    from ensemble_boxes import weighted_boxes_fusion
+    USE_ENSEMBLE_BOXES = True
+except Exception:
+    USE_ENSEMBLE_BOXES = False
+    print("[INFO] ensemble-boxes not available. Using internal WBF fallback.")
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+@dataclass
+class CFG:
+    # -------------------------
+    # Dataset paths
+    # -------------------------
+    DATA_ROOT_CANDIDATES = [
+        "/kaggle/input/evd4uav",
+        "/kaggle/input/evd4uav-dataset",
+        "/kaggle/input/datasets/HMS97/EVD4UAV",
+        "/kaggle/input",
+    ]
+
+    WORKDIR = "/kaggle/working/SAA_DefNet"
+    YOLO_DIR = "/kaggle/working/SAA_DefNet/yolo_dataset"
+    RUNS_DIR = "/kaggle/working/SAA_DefNet/runs"
+    TEMP_DIR = "/kaggle/working/SAA_DefNet/temp_secure_views"
+    CSV_DIR = "/kaggle/working/SAA_DefNet/results"
+    PLOTS_DIR = "/kaggle/working/SAA_DefNet/plots"
+
+    # -------------------------
+    # Model settings
+    # -------------------------
+    BASE_MODEL = "yolov8x.pt"       # Use yolov8s.pt/yolov8m.pt if GPU memory is limited
+    IMGSZ = 960
+    IMGSZ_HIGH_ALT = 1024
+    BATCH = 8
+    WORKERS = 2
+    DEVICE = 0 if torch.cuda.is_available() else "cpu"
+
+    # Training epochs
+    EPOCHS_GLOBAL = 2
+    EPOCHS_ALT = 2
+    EPOCHS_BASELINE = 2
+
+    # -------------------------
+    # Detection thresholds
+    # -------------------------
+    CONF_THR = 0.001
+    IOU_THR = 0.65
+    EVAL_SCORE_THR = 0.25
+    MAX_DET = 300
+
+    # -------------------------
+    # Fusion settings
+    # -------------------------
+    WBF_IOU = 0.55
+    SKIP_BOX_THR = 0.001
+
+    # -------------------------
+    # Security module settings
+    # -------------------------
+    ENABLE_SECURITY = True
+    USE_TTA = True
+    USE_SECURE_VIEW = True
+
+    SECURITY_IOU_MATCH = 0.45
+    SECURITY_LOW_THRESHOLD = 0.65
+    SECURITY_MED_THRESHOLD = 0.82
+    SECURITY_MIN_SCORE_FACTOR = 0.35
+    SECURITY_MAX_SCORE_FACTOR = 1.00
+
+    # -------------------------
+    # Dataset split
+    # -------------------------
+    TEST_SIZE = 0.15
+    VAL_SIZE = 0.15
+    SEED = 42
+
+    ALT_NAMES = ["50m", "70m", "90m"]
+    CLASS_NAMES = ["vehicle"]
+
+
+cfg = CFG()
+
+
+def seed_everything(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+seed_everything(cfg.SEED)
+
+
+def ensure_dir(path):
+    os.makedirs(path, exist_ok=True)
+
+
+for d in [cfg.WORKDIR, cfg.YOLO_DIR, cfg.RUNS_DIR, cfg.TEMP_DIR, cfg.CSV_DIR, cfg.PLOTS_DIR]:
+    ensure_dir(d)
+
+
+# ============================================================
+# 2. BASIC UTILITIES
+# ============================================================
+
+def find_data_root():
+    for p in cfg.DATA_ROOT_CANDIDATES:
+        if os.path.exists(p):
+            imgs = []
+            for ext in ["*.jpg", "*.jpeg", "*.png", "*.bmp"]:
+                imgs.extend(glob.glob(os.path.join(p, "**", ext), recursive=True))
+            if len(imgs) > 0:
+                print(f"[DATA] Using dataset root: {p}")
+                print(f"[DATA] Found {len(imgs)} images.")
+                return p
+    raise FileNotFoundError(
+        "Dataset root not found. Please update CFG.DATA_ROOT_CANDIDATES with the correct EVD4UAV path."
+    )
+
+
+def infer_altitude_from_path(path):
+    s = str(path).lower()
+
+    patterns = {
+        "50m": [r"50m", r"50_m", r"50-meter", r"50meter", r"alt50", r"alt_50"],
+        "70m": [r"70m", r"70_m", r"70-meter", r"70meter", r"alt70", r"alt_70"],
+        "90m": [r"90m", r"90_m", r"90-meter", r"90meter", r"alt90", r"alt_90"],
+    }
+
+    for alt, pats in patterns.items():
+        for pat in pats:
+            if re.search(pat, s):
+                return alt
+
+    return "unknown"
+
+
+def polygon_to_xyxy(points_str):
+    pts = []
+    for p in points_str.strip().split(";"):
+        if "," in p:
+            x, y = p.split(",")[:2]
+            pts.append((float(x), float(y)))
+    if len(pts) == 0:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def clip_box(box, w, h):
+    x1, y1, x2, y2 = box
+    x1 = max(0, min(float(x1), w - 1))
+    y1 = max(0, min(float(y1), h - 1))
+    x2 = max(0, min(float(x2), w - 1))
+    y2 = max(0, min(float(y2), h - 1))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def xyxy_to_yolo(box, w, h):
+    x1, y1, x2, y2 = box
+    xc = ((x1 + x2) / 2.0) / w
+    yc = ((y1 + y2) / 2.0) / h
+    bw = (x2 - x1) / w
+    bh = (y2 - y1) / h
+    return [0, xc, yc, bw, bh]
+
+
+def image_size(path):
+    with Image.open(path) as im:
+        return im.size
+
+
+# ============================================================
+# 3. PARSE EVD4UAV ANNOTATIONS
+# Supports CVAT XML and YOLO txt if already available
+# ============================================================
+
+def parse_cvat_xml(xml_path, data_root):
+    records = []
+
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+    except Exception:
+        return records
+
+    for img_node in root.findall(".//image"):
+        name = img_node.attrib.get("name", "")
+        width = int(float(img_node.attrib.get("width", 0)))
+        height = int(float(img_node.attrib.get("height", 0)))
+
+        image_candidates = glob.glob(os.path.join(data_root, "**", os.path.basename(name)), recursive=True)
+        if len(image_candidates) == 0:
+            continue
+
+        image_path = image_candidates[0]
+        objects = []
+
+        for box_node in img_node.findall("box"):
+            label = box_node.attrib.get("label", "vehicle").lower()
+            xtl = float(box_node.attrib.get("xtl", 0))
+            ytl = float(box_node.attrib.get("ytl", 0))
+            xbr = float(box_node.attrib.get("xbr", 0))
+            ybr = float(box_node.attrib.get("ybr", 0))
+            box = clip_box([xtl, ytl, xbr, ybr], width, height)
+            if box is not None:
+                objects.append({"bbox": box, "label": "vehicle"})
+
+        for poly_node in img_node.findall("polygon"):
+            pts = poly_node.attrib.get("points", "")
+            box = polygon_to_xyxy(pts)
+            if box is not None:
+                box = clip_box(box, width, height)
+                if box is not None:
+                    objects.append({"bbox": box, "label": "vehicle"})
+
+        if len(objects) > 0:
+            alt = infer_altitude_from_path(image_path)
+            records.append({
+                "image_path": image_path,
+                "image_name": os.path.basename(image_path),
+                "width": width,
+                "height": height,
+                "altitude": alt,
+                "objects": objects,
+            })
+
+    return records
+
+
+def parse_yolo_txt_annotations(data_root):
+    records = []
+
+    image_paths = []
+    for ext in ["*.jpg", "*.jpeg", "*.png", "*.bmp"]:
+        image_paths.extend(glob.glob(os.path.join(data_root, "**", ext), recursive=True))
+
+    for img_path in image_paths:
+        stem = Path(img_path).stem
+        possible_txt = glob.glob(os.path.join(data_root, "**", stem + ".txt"), recursive=True)
+        if len(possible_txt) == 0:
+            continue
+
+        w, h = image_size(img_path)
+        objects = []
+
+        with open(possible_txt[0], "r", encoding="utf-8", errors="ignore") as f:
+            lines = [x.strip() for x in f.readlines() if x.strip()]
+
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+
+            _, xc, yc, bw, bh = map(float, parts[:5])
+            x1 = (xc - bw / 2.0) * w
+            y1 = (yc - bh / 2.0) * h
+            x2 = (xc + bw / 2.0) * w
+            y2 = (yc + bh / 2.0) * h
+            box = clip_box([x1, y1, x2, y2], w, h)
+            if box is not None:
+                objects.append({"bbox": box, "label": "vehicle"})
+
+        if len(objects) > 0:
+            alt = infer_altitude_from_path(img_path)
+            records.append({
+                "image_path": img_path,
+                "image_name": os.path.basename(img_path),
+                "width": w,
+                "height": h,
+                "altitude": alt,
+                "objects": objects,
+            })
+
+    return records
+
+
+def load_evd4uav_records():
+    data_root = find_data_root()
+
+    xml_files = glob.glob(os.path.join(data_root, "**", "*.xml"), recursive=True)
+    all_records = []
+
+    print(f"[ANNOT] Found {len(xml_files)} XML files.")
+
+    for xml_path in xml_files:
+        recs = parse_cvat_xml(xml_path, data_root)
+        all_records.extend(recs)
+
+    if len(all_records) == 0:
+        print("[ANNOT] No CVAT XML records found. Trying YOLO txt annotations...")
+        all_records = parse_yolo_txt_annotations(data_root)
+
+    if len(all_records) == 0:
+        raise RuntimeError(
+            "No annotations were parsed. Check whether the dataset has CVAT XML or YOLO txt labels."
+        )
+
+    # Deduplicate by image path
+    dedup = {}
+    for r in all_records:
+        dedup[r["image_path"]] = r
+    records = list(dedup.values())
+
+    # Altitude fallback if unknown
+    unknown_count = sum(1 for r in records if r["altitude"] == "unknown")
+    used_altitude_fallback = False
+
+    if unknown_count > 0:
+        used_altitude_fallback = True
+        print(f"[ALTITUDE] {unknown_count} images have unknown altitude. Applying balanced fallback assignment.")
+
+        # Balanced pseudo-altitude assignment for files without altitude in name/path
+        for i, r in enumerate(records):
+            if r["altitude"] == "unknown":
+                r["altitude"] = cfg.ALT_NAMES[i % len(cfg.ALT_NAMES)]
+
+    print(f"[DATA] Parsed images: {len(records)}")
+    print(f"[DATA] Altitude distribution: {Counter([r['altitude'] for r in records])}")
+    print(f"[DATA] Total boxes: {sum(len(r['objects']) for r in records)}")
+
+    return records, used_altitude_fallback
+
+
+# ============================================================
+# 4. SPLIT DATASET AND BUILD YOLO FORMAT
+# ============================================================
+
+def safe_stratified_split(records):
+    y = [r["altitude"] for r in records]
+
+    try:
+        train_val, test = train_test_split(
+            records,
+            test_size=cfg.TEST_SIZE,
+            random_state=cfg.SEED,
+            stratify=y
+        )
+    except Exception:
+        print("[SPLIT] Stratified test split failed. Using random split.")
+        train_val, test = train_test_split(
+            records,
+            test_size=cfg.TEST_SIZE,
+            random_state=cfg.SEED,
+            stratify=None
+        )
+
+    y_tv = [r["altitude"] for r in train_val]
+    val_ratio = cfg.VAL_SIZE / (1.0 - cfg.TEST_SIZE)
+
+    try:
+        train, val = train_test_split(
+            train_val,
+            test_size=val_ratio,
+            random_state=cfg.SEED,
+            stratify=y_tv
+        )
+    except Exception:
+        print("[SPLIT] Stratified val split failed. Using random split.")
+        train, val = train_test_split(
+            train_val,
+            test_size=val_ratio,
+            random_state=cfg.SEED,
+            stratify=None
+        )
+
+    print(f"[SPLIT] train={len(train)}, val={len(val)}, test={len(test)}")
+    print("[SPLIT] train altitude:", Counter([r["altitude"] for r in train]))
+    print("[SPLIT] val altitude:", Counter([r["altitude"] for r in val]))
+    print("[SPLIT] test altitude:", Counter([r["altitude"] for r in test]))
+
+    return train, val, test
+
+
+def write_yolo_record(record, img_dst, label_dst):
+    shutil.copy2(record["image_path"], img_dst)
+
+    w, h = record["width"], record["height"]
+    label_lines = []
+
+    for obj in record["objects"]:
+        box = obj["bbox"]
+        yolo = xyxy_to_yolo(box, w, h)
+        cls, xc, yc, bw, bh = yolo
+        label_lines.append(f"{cls} {xc:.6f} {yc:.6f} {bw:.6f} {bh:.6f}")
+
+    with open(label_dst, "w", encoding="utf-8") as f:
+        f.write("\n".join(label_lines))
+
+
+def build_yolo_dataset(split_records, out_dir, split_name):
+    img_dir = os.path.join(out_dir, "images", split_name)
+    lab_dir = os.path.join(out_dir, "labels", split_name)
+    ensure_dir(img_dir)
+    ensure_dir(lab_dir)
+
+    for r in tqdm(split_records, desc=f"YOLO {split_name}"):
+        ext = Path(r["image_path"]).suffix
+        safe_name = Path(r["image_path"]).stem.replace(" ", "_")
+        img_dst = os.path.join(img_dir, safe_name + ext)
+        lab_dst = os.path.join(lab_dir, safe_name + ".txt")
+
+        write_yolo_record(r, img_dst, lab_dst)
+
+    return img_dir, lab_dir
+
+
+def write_data_yaml(out_dir, name="data.yaml"):
+    data = {
+        "path": out_dir,
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "names": {0: "vehicle"},
+        "nc": 1,
+    }
+    yaml_path = os.path.join(out_dir, name)
+    with open(yaml_path, "w", encoding="utf-8") as f:
+        yaml.dump(data, f)
+    return yaml_path
+
+
+def prepare_one_yolo_dataset(train, val, test, out_dir):
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+    ensure_dir(out_dir)
+
+    build_yolo_dataset(train, out_dir, "train")
+    build_yolo_dataset(val, out_dir, "val")
+    build_yolo_dataset(test, out_dir, "test")
+
+    return write_data_yaml(out_dir)
+
+
+def prepare_all_datasets():
+    records, used_altitude_fallback = load_evd4uav_records()
+    train, val, test = safe_stratified_split(records)
+
+    global_dir = os.path.join(cfg.YOLO_DIR, "global")
+    global_yaml = prepare_one_yolo_dataset(train, val, test, global_dir)
+
+    alt_dirs = {}
+    alt_status = {}
+
+    for alt in cfg.ALT_NAMES:
+        tr = [r for r in train if r["altitude"] == alt]
+        va = [r for r in val if r["altitude"] == alt]
+        te = [r for r in test if r["altitude"] == alt]
+
+        usable = len(tr) >= 10 and len(va) >= 3
+
+        alt_status[alt] = {
+            "train": len(tr),
+            "val": len(va),
+            "test": len(te),
+            "usable": usable,
+        }
+
+        alt_dir = os.path.join(cfg.YOLO_DIR, f"alt_{alt}")
+        alt_dirs[alt] = alt_dir
+
+        if usable:
+            prepare_one_yolo_dataset(tr, va, te, alt_dir)
+
+    print("[ALT STATUS]")
+    print(pd.DataFrame(alt_status).T)
+
+    return train, val, test, global_dir, alt_dirs, alt_status, used_altitude_fallback
+
+
+# ============================================================
+# 5. SAA-DEFNET TRAINING
+# ============================================================
+
+def train_yolov8(data_yaml, run_name, epochs, imgsz, batch, project, extra_hyp=None):
+    model = YOLO(cfg.BASE_MODEL)
+
+    args = dict(
+        data=data_yaml,
+        epochs=epochs,
+        imgsz=imgsz,
+        batch=batch,
+        project=project,
+        name=run_name,
+        device=cfg.DEVICE,
+        workers=cfg.WORKERS,
+        cache=False,
+        pretrained=True,
+        optimizer="AdamW",
+        lr0=2e-4,
+        lrf=0.01,
+        weight_decay=1e-4,
+        warmup_epochs=3.0,
+
+        # Standard UAV augmentations
+        hsv_h=0.015,
+        hsv_s=0.70,
+        hsv_v=0.40,
+        degrees=0.0,
+        translate=0.10,
+        scale=0.40,
+        shear=0.0,
+        perspective=0.0,
+        flipud=0.0,
+        fliplr=0.5,
+        mosaic=0.70,
+        mixup=0.10,
+        copy_paste=0.0,
+        close_mosaic=10,
+
+        patience=10,
+        cos_lr=True,
+        amp=True,
+        plots=True,
+        save=True,
+        save_period=-1,
+        single_cls=True,
+        val=True,
+        verbose=True,
+    )
+
+    if extra_hyp:
+        args.update(extra_hyp)
+
+    print(f"\n[TRAIN] {run_name}")
+    model.train(**args)
+
+    best_path = os.path.join(project, run_name, "weights", "best.pt")
+    return best_path
+
+
+def train_saa_defnet(global_dir, alt_dirs, alt_status):
+    project = os.path.join(cfg.RUNS_DIR, "SAA_DefNet")
+    ensure_dir(project)
+
+    paths = {}
+
+    # Global expert
+    paths["global"] = train_yolov8(
+        data_yaml=os.path.join(global_dir, "data.yaml"),
+        run_name="global_expert",
+        epochs=cfg.EPOCHS_GLOBAL,
+        imgsz=cfg.IMGSZ,
+        batch=cfg.BATCH,
+        project=project,
+        extra_hyp={
+            "mosaic": 0.80,
+            "mixup": 0.12,
+            "scale": 0.45,
+        }
+    )
+
+    # Altitude experts
+    for alt in cfg.ALT_NAMES:
+        if not alt_status[alt]["usable"]:
+            print(f"[SKIP] {alt} expert skipped: {alt_status[alt]}")
+            paths[alt] = None
+            continue
+
+        local_imgsz = cfg.IMGSZ_HIGH_ALT if alt == "90m" else cfg.IMGSZ
+
+        if alt == "50m":
+            hyp = {"mosaic": 0.65, "mixup": 0.05, "scale": 0.35}
+        elif alt == "70m":
+            hyp = {"mosaic": 0.70, "mixup": 0.08, "scale": 0.32}
+        else:
+            hyp = {"mosaic": 0.55, "mixup": 0.03, "scale": 0.22}
+
+        paths[alt] = train_yolov8(
+            data_yaml=os.path.join(alt_dirs[alt], "data.yaml"),
+            run_name=f"altitude_expert_{alt}",
+            epochs=cfg.EPOCHS_ALT,
+            imgsz=local_imgsz,
+            batch=cfg.BATCH,
+            project=project,
+            extra_hyp=hyp
+        )
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    with open(os.path.join(cfg.CSV_DIR, "saa_defnet_model_paths.json"), "w", encoding="utf-8") as f:
+        json.dump(paths, f, indent=2)
+
+    return paths
+
+
+def load_models(model_paths):
+    models = {}
+    for name, path in model_paths.items():
+        if path is not None and os.path.exists(path):
+            models[name] = YOLO(path)
+            print(f"[LOAD] {name}: {path}")
+        else:
+            print(f"[MISS] {name}: {path}")
+    return models
+
+
+# ============================================================
+# 6. SECURE PREPROCESSING BRANCH
+# ============================================================
+
+def secure_enhance_image(image_path):
+    """
+    Secure enhancement view:
+    - CLAHE for local contrast
+    - mild gamma correction
+    - high-frequency suppression to reduce patch-like artifacts
+    """
+    img = cv2.imread(image_path)
+    if img is None:
+        raise FileNotFoundError(image_path)
+
+    # BGR to LAB
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l2 = clahe.apply(l)
+
+    lab2 = cv2.merge([l2, a, b])
+    enhanced = cv2.cvtColor(lab2, cv2.COLOR_LAB2BGR)
+
+    # Gamma correction
+    gamma = 0.90
+    inv_gamma = 1.0 / gamma
+    table = np.array([(i / 255.0) ** inv_gamma * 255 for i in np.arange(256)]).astype("uint8")
+    enhanced = cv2.LUT(enhanced, table)
+
+    # Mild high-frequency suppression
+    blur = cv2.GaussianBlur(enhanced, (0, 0), 1.2)
+    residual = cv2.absdiff(enhanced, blur)
+    residual_gray = cv2.cvtColor(residual, cv2.COLOR_BGR2GRAY)
+    _, mask = cv2.threshold(residual_gray, 45, 255, cv2.THRESH_BINARY)
+
+    mask = cv2.GaussianBlur(mask, (7, 7), 0)
+    mask_f = (mask.astype(np.float32) / 255.0)[..., None]
+
+    secure = enhanced.astype(np.float32) * (1 - 0.18 * mask_f) + blur.astype(np.float32) * (0.18 * mask_f)
+    secure = np.clip(secure, 0, 255).astype(np.uint8)
+
+    return secure
+
+
+def get_secure_view_path(image_path):
+    ensure_dir(cfg.TEMP_DIR)
+    out_path = os.path.join(cfg.TEMP_DIR, Path(image_path).stem + "_secure.jpg")
+    if not os.path.exists(out_path):
+        secure = secure_enhance_image(image_path)
+        cv2.imwrite(out_path, secure)
+    return out_path
+
+
+# ============================================================
+# 7. BOX AND FUSION UTILITIES
+# ============================================================
+
+def compute_iou_xyxy(box, boxes):
+    if len(boxes) == 0:
+        return np.array([], dtype=np.float32)
+
+    box = np.array(box, dtype=np.float32)
+    boxes = np.array(boxes, dtype=np.float32)
+
+    x1 = np.maximum(box[0], boxes[:, 0])
+    y1 = np.maximum(box[1], boxes[:, 1])
+    x2 = np.minimum(box[2], boxes[:, 2])
+    y2 = np.minimum(box[3], boxes[:, 3])
+
+    inter = np.maximum(0, x2 - x1) * np.maximum(0, y2 - y1)
+
+    area1 = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+    area2 = np.maximum(0, boxes[:, 2] - boxes[:, 0]) * np.maximum(0, boxes[:, 3] - boxes[:, 1])
+
+    union = area1 + area2 - inter + 1e-9
+    return inter / union
+
+
+def normalize_boxes_for_wbf(boxes, w, h):
+    if len(boxes) == 0:
+        return []
+    boxes = np.array(boxes, dtype=np.float32).copy()
+    boxes[:, [0, 2]] /= float(w)
+    boxes[:, [1, 3]] /= float(h)
+    boxes = np.clip(boxes, 0, 1)
+    return boxes.tolist()
+
+
+def denormalize_boxes_from_wbf(boxes, w, h):
+    if len(boxes) == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    boxes = np.array(boxes, dtype=np.float32).copy()
+    boxes[:, [0, 2]] *= float(w)
+    boxes[:, [1, 3]] *= float(h)
+    return boxes
+
+
+def internal_wbf(boxes_list, scores_list, labels_list, weights=None, iou_thr=0.55, skip_box_thr=0.001):
+    """
+    Simple WBF fallback for single-class detection.
+    """
+    all_boxes = []
+    all_scores = []
+    all_labels = []
+
+    if weights is None:
+        weights = [1.0] * len(boxes_list)
+
+    for boxes, scores, labels, wt in zip(boxes_list, scores_list, labels_list, weights):
+        for b, s, l in zip(boxes, scores, labels):
+            if s < skip_box_thr:
+                continue
+            all_boxes.append(np.array(b, dtype=np.float32))
+            all_scores.append(float(s) * float(wt))
+            all_labels.append(int(l))
+
+    if len(all_boxes) == 0:
+        return [], [], []
+
+    order = np.argsort(-np.array(all_scores))
+    all_boxes = [all_boxes[i] for i in order]
+    all_scores = [all_scores[i] for i in order]
+    all_labels = [all_labels[i] for i in order]
+
+    fused_boxes = []
+    fused_scores = []
+    fused_labels = []
+
+    used = np.zeros(len(all_boxes), dtype=bool)
+
+    for i in range(len(all_boxes)):
+        if used[i]:
+            continue
+
+        group_idx = [i]
+        used[i] = True
+
+        for j in range(i + 1, len(all_boxes)):
+            if used[j]:
+                continue
+            iou = compute_iou_xyxy(all_boxes[i], np.array([all_boxes[j]]))[0]
+            if iou >= iou_thr and all_labels[j] == all_labels[i]:
+                group_idx.append(j)
+                used[j] = True
+
+        group_boxes = np.array([all_boxes[k] for k in group_idx], dtype=np.float32)
+        group_scores = np.array([all_scores[k] for k in group_idx], dtype=np.float32)
+
+        weights_sum = np.sum(group_scores) + 1e-9
+        fused_box = np.sum(group_boxes * group_scores[:, None], axis=0) / weights_sum
+        fused_score = float(np.max(group_scores))
+
+        fused_boxes.append(fused_box.tolist())
+        fused_scores.append(fused_score)
+        fused_labels.append(all_labels[i])
+
+    return fused_boxes, fused_scores, fused_labels
+
+
+def run_wbf(boxes_list, scores_list, labels_list, weights, w, h):
+    if USE_ENSEMBLE_BOXES:
+        boxes_f, scores_f, labels_f = weighted_boxes_fusion(
+            boxes_list,
+            scores_list,
+            labels_list,
+            weights=weights,
+            iou_thr=cfg.WBF_IOU,
+            skip_box_thr=cfg.SKIP_BOX_THR,
+        )
+    else:
+        boxes_f, scores_f, labels_f = internal_wbf(
+            boxes_list,
+            scores_list,
+            labels_list,
+            weights=weights,
+            iou_thr=cfg.WBF_IOU,
+            skip_box_thr=cfg.SKIP_BOX_THR,
+        )
+
+    boxes_f = denormalize_boxes_from_wbf(boxes_f, w, h)
+    scores_f = np.array(scores_f, dtype=np.float32)
+    labels_f = np.array(labels_f, dtype=np.int64)
+
+    return boxes_f, scores_f, labels_f
+
+
+# ============================================================
+# 8. INFERENCE AND SECURITY SCORING
+# ============================================================
+
+def predict_one_model(model, image_path, imgsz, tta=False):
+    res = model.predict(
+        source=image_path,
+        imgsz=imgsz,
+        conf=cfg.CONF_THR,
+        iou=cfg.IOU_THR,
+        device=cfg.DEVICE,
+        verbose=False,
+        augment=tta,
+        agnostic_nms=False,
+        max_det=cfg.MAX_DET,
+    )[0]
+
+    if res.boxes is None or len(res.boxes) == 0:
+        return (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+        )
+
+    boxes = res.boxes.xyxy.cpu().numpy().astype(np.float32)
+    scores = res.boxes.conf.cpu().numpy().astype(np.float32)
+    labels = np.zeros((len(scores),), dtype=np.int64)
+
+    return boxes, scores, labels
+
+
+def roi_patch_anomaly_score(image_path, box):
+    """
+    Lower score means more suspicious.
+    Detects very high-frequency or very unnatural texture/color inside ROI.
+    """
+    try:
+        img = cv2.imread(image_path)
+        if img is None:
+            return 1.0
+
+        h, w = img.shape[:2]
+        x1, y1, x2, y2 = [int(round(v)) for v in box]
+        x1 = max(0, min(x1, w - 1))
+        x2 = max(0, min(x2, w - 1))
+        y1 = max(0, min(y1, h - 1))
+        y2 = max(0, min(y2, h - 1))
+
+        if x2 <= x1 or y2 <= y1:
+            return 0.60
+
+        roi = img[y1:y2, x1:x2]
+        if roi.size == 0:
+            return 0.60
+
+        roi_f = roi.astype(np.float32) / 255.0
+        color_std = float(roi_f.std())
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        lap = cv2.Laplacian(gray, cv2.CV_32F)
+        hf_energy = float(np.mean(np.abs(lap))) / 255.0
+
+        score = 1.0
+
+        if color_std > 0.34:
+            score *= 0.78
+        elif color_std < 0.035:
+            score *= 0.86
+
+        if hf_energy > 0.18:
+            score *= 0.72
+        elif hf_energy > 0.12:
+            score *= 0.84
+
+        return float(np.clip(score, cfg.SECURITY_MIN_SCORE_FACTOR, 1.0))
+
+    except Exception:
+        return 1.0
+
+
+def security_level(score):
+    if score < cfg.SECURITY_LOW_THRESHOLD:
+        return "low"
+    if score < cfg.SECURITY_MED_THRESHOLD:
+        return "medium"
+    return "high"
+
+
+def select_altitude_experts(models, altitude):
+    selected = []
+
+    if "global" in models:
+        selected.append("global")
+
+    if altitude in models:
+        selected.append(altitude)
+
+    # Neighbor experts improve stability under altitude uncertainty
+    if altitude == "50m":
+        neighbors = ["70m"]
+    elif altitude == "70m":
+        neighbors = ["50m", "90m"]
+    elif altitude == "90m":
+        neighbors = ["70m"]
+    else:
+        neighbors = ["50m", "70m", "90m"]
+
+    for n in neighbors:
+        if n in models:
+            selected.append(n)
+
+    # Remove duplicates
+    seen = set()
+    selected = [x for x in selected if not (x in seen or seen.add(x))]
+
+    if len(selected) == 0:
+        raise RuntimeError("No available models for inference.")
+
+    return selected
+
+
+def apply_saa_security(image_path, predictions_by_model):
+    model_names = list(predictions_by_model.keys())
+    security_rows = []
+
+    for name in model_names:
+        pred = predictions_by_model[name]
+
+        boxes = pred["boxes"]
+        scores = pred["scores"]
+        tta_boxes = pred.get("boxes_tta", np.zeros((0, 4), dtype=np.float32))
+
+        secure_scores = []
+        sec_scores = []
+
+        for i, box in enumerate(boxes):
+            score = 1.0
+
+            # 1) Cross-expert consistency
+            if len(model_names) > 1:
+                votes = 0
+                total = 0
+                for other in model_names:
+                    if other == name:
+                        continue
+                    other_boxes = predictions_by_model[other]["boxes"]
+                    total += 1
+                    if len(other_boxes) == 0:
+                        continue
+                    ious = compute_iou_xyxy(box, other_boxes)
+                    if len(ious) > 0 and np.max(ious) >= cfg.SECURITY_IOU_MATCH:
+                        votes += 1
+
+                consistency = votes / max(1, total)
+                score *= (0.55 + 0.45 * consistency)
+
+            # 2) TTA consistency
+            if len(tta_boxes) > 0:
+                ious_tta = compute_iou_xyxy(box, tta_boxes)
+                tta_consistency = float(np.max(ious_tta)) if len(ious_tta) else 0.0
+                score *= (0.60 + 0.40 * tta_consistency)
+            else:
+                score *= 0.90
+
+            # 3) ROI anomaly score
+            score *= roi_patch_anomaly_score(image_path, box)
+
+            score = float(np.clip(score, cfg.SECURITY_MIN_SCORE_FACTOR, cfg.SECURITY_MAX_SCORE_FACTOR))
+
+            sec_scores.append(score)
+            secure_scores.append(float(scores[i]) * score)
+
+            security_rows.append({
+                "model": name,
+                "det_idx": i,
+                "raw_score": float(scores[i]),
+                "security_score": score,
+                "secure_score": float(scores[i]) * score,
+                "security_level": security_level(score),
+            })
+
+        pred["security_scores"] = np.array(sec_scores, dtype=np.float32)
+        pred["secure_scores"] = np.array(secure_scores, dtype=np.float32)
+
+    return predictions_by_model, security_rows
+
+
+def infer_saa_defnet(models, image_path, altitude, use_tta=True, use_secure_view=True):
+    with Image.open(image_path) as im:
+        w, h = im.size
+
+    selected = select_altitude_experts(models, altitude)
+
+    predictions_by_model = {}
+
+    # Normal branch
+    for name in selected:
+        imgsz = cfg.IMGSZ_HIGH_ALT if name == "90m" else cfg.IMGSZ
+
+        boxes, scores, labels = predict_one_model(
+            models[name],
+            image_path=image_path,
+            imgsz=imgsz,
+            tta=False
+        )
+
+        if use_tta:
+            boxes_tta, scores_tta, labels_tta = predict_one_model(
+                models[name],
+                image_path=image_path,
+                imgsz=imgsz,
+                tta=True
+            )
+        else:
+            boxes_tta = np.zeros((0, 4), dtype=np.float32)
+            scores_tta = np.zeros((0,), dtype=np.float32)
+            labels_tta = np.zeros((0,), dtype=np.int64)
+
+        predictions_by_model[name] = {
+            "boxes": boxes,
+            "scores": scores,
+            "labels": labels,
+            "boxes_tta": boxes_tta,
+            "scores_tta": scores_tta,
+            "labels_tta": labels_tta,
+        }
+
+    # Secure enhanced-view branch
+    if use_secure_view:
+        secure_path = get_secure_view_path(image_path)
+
+        for name in selected:
+            imgsz = cfg.IMGSZ_HIGH_ALT if name == "90m" else cfg.IMGSZ
+            b, s, l = predict_one_model(models[name], secure_path, imgsz=imgsz, tta=False)
+
+            branch_name = f"{name}_secure_view"
+            predictions_by_model[branch_name] = {
+                "boxes": b,
+                "scores": s * 0.92,
+                "labels": l,
+                "boxes_tta": np.zeros((0, 4), dtype=np.float32),
+                "scores_tta": np.zeros((0,), dtype=np.float32),
+                "labels_tta": np.zeros((0,), dtype=np.int64),
+            }
+
+    if cfg.ENABLE_SECURITY:
+        predictions_by_model, security_report = apply_saa_security(image_path, predictions_by_model)
+    else:
+        security_report = []
+        for name, pred in predictions_by_model.items():
+            pred["secure_scores"] = pred["scores"].copy()
+            pred["security_scores"] = np.ones_like(pred["scores"], dtype=np.float32)
+
+    boxes_list, scores_list, labels_list, weights = [], [], [], []
+
+    for name, pred in predictions_by_model.items():
+        boxes = pred["boxes"]
+        scores = pred["secure_scores"] if cfg.ENABLE_SECURITY else pred["scores"]
+        labels = pred["labels"]
+
+        if len(boxes) > 0:
+            boxes_list.append(normalize_boxes_for_wbf(boxes, w, h))
+            scores_list.append(scores.tolist())
+            labels_list.append(labels.tolist())
+
+            if name == "global":
+                weights.append(1.50)
+            elif name == altitude:
+                weights.append(2.00)
+            elif "secure_view" in name:
+                weights.append(0.80)
+            else:
+                weights.append(0.85)
+
+        # Add TTA predictions with lower weight
+        if use_tta and "secure_view" not in name and len(pred["boxes_tta"]) > 0:
+            tta_scores = pred["scores_tta"].copy()
+            if cfg.ENABLE_SECURITY and len(pred["security_scores"]) > 0:
+                tta_scores = tta_scores * float(np.mean(pred["security_scores"]))
+
+            boxes_list.append(normalize_boxes_for_wbf(pred["boxes_tta"], w, h))
+            scores_list.append(tta_scores.tolist())
+            labels_list.append(pred["labels_tta"].tolist())
+            weights.append(0.70)
+
+    if len(boxes_list) == 0:
+        image_security = 1.0
+        return (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+            security_report,
+            image_security,
+        )
+
+    boxes_f, scores_f, labels_f = run_wbf(
+        boxes_list=boxes_list,
+        scores_list=scores_list,
+        labels_list=labels_list,
+        weights=weights,
+        w=w,
+        h=h,
+    )
+
+    if len(security_report) > 0:
+        image_security = float(np.mean([r["security_score"] for r in security_report]))
+    else:
+        image_security = 1.0
+
+    return boxes_f, scores_f, labels_f, security_report, image_security
+
+
+# ============================================================
+# 9. EVALUATION METRICS
+# ============================================================
+
+def compute_detection_metrics(pred_records, gt_records, score_thr=0.25, iou_thr=0.5):
+    gt_map = {r["image_name"]: r for r in gt_records}
+
+    TP = 0
+    FP = 0
+    FN = 0
+
+    for pred in pred_records:
+        image_name = pred["image_name"]
+        gt = gt_map[image_name]
+        gt_boxes = np.array([o["bbox"] for o in gt["objects"]], dtype=np.float32)
+
+        boxes = np.array(pred["boxes"], dtype=np.float32)
+        scores = np.array(pred["scores"], dtype=np.float32)
+
+        keep = scores >= score_thr
+        boxes = boxes[keep]
+        scores = scores[keep]
+
+        matched = np.zeros((len(gt_boxes),), dtype=bool)
+
+        if len(boxes) == 0:
+            FN += len(gt_boxes)
+            continue
+
+        order = np.argsort(-scores)
+        boxes = boxes[order]
+
+        for b in boxes:
+            if len(gt_boxes) == 0:
+                FP += 1
+                continue
+
+            ious = compute_iou_xyxy(b, gt_boxes)
+            best_idx = int(np.argmax(ious))
+            best_iou = float(ious[best_idx])
+
+            if best_iou >= iou_thr and not matched[best_idx]:
+                TP += 1
+                matched[best_idx] = True
+            else:
+                FP += 1
+
+        FN += int(np.sum(~matched))
+
+    precision = TP / max(1, TP + FP)
+    recall = TP / max(1, TP + FN)
+    f1 = 2 * precision * recall / max(1e-9, precision + recall)
+
+    return {
+        "TP": TP,
+        "FP": FP,
+        "FN": FN,
+        "Precision": precision,
+        "Recall": recall,
+        "F1": f1,
+    }
+
+
+def compute_ap50(pred_records, gt_records, iou_thr=0.5):
+    gt_map = {r["image_name"]: r for r in gt_records}
+
+    all_scores = []
+    all_tp = []
+    total_gt = 0
+
+    for pred in pred_records:
+        image_name = pred["image_name"]
+        gt = gt_map[image_name]
+        gt_boxes = np.array([o["bbox"] for o in gt["objects"]], dtype=np.float32)
+        total_gt += len(gt_boxes)
+
+        boxes = np.array(pred["boxes"], dtype=np.float32)
+        scores = np.array(pred["scores"], dtype=np.float32)
+
+        if len(boxes) == 0:
+            continue
+
+        order = np.argsort(-scores)
+        boxes = boxes[order]
+        scores = scores[order]
+
+        matched = np.zeros((len(gt_boxes),), dtype=bool)
+
+        for b, s in zip(boxes, scores):
+            all_scores.append(float(s))
+
+            if len(gt_boxes) == 0:
+                all_tp.append(0)
+                continue
+
+            ious = compute_iou_xyxy(b, gt_boxes)
+            j = int(np.argmax(ious))
+            best_iou = float(ious[j])
+
+            if best_iou >= iou_thr and not matched[j]:
+                all_tp.append(1)
+                matched[j] = True
+            else:
+                all_tp.append(0)
+
+    if total_gt == 0 or len(all_scores) == 0:
+        return 0.0
+
+    order = np.argsort(-np.array(all_scores))
+    tp = np.array(all_tp)[order]
+    fp = 1 - tp
+
+    tp_c = np.cumsum(tp)
+    fp_c = np.cumsum(fp)
+
+    rec = tp_c / max(1, total_gt)
+    prec = tp_c / np.maximum(1, tp_c + fp_c)
+
+    mrec = np.concatenate([[0.0], rec, [1.0]])
+    mpre = np.concatenate([[0.0], prec, [0.0]])
+
+    for i in range(len(mpre) - 1, 0, -1):
+        mpre[i - 1] = max(mpre[i - 1], mpre[i])
+
+    idx = np.where(mrec[1:] != mrec[:-1])[0]
+    ap = np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1])
+
+    return float(ap)
+
+
+def compute_ap_range(pred_records, gt_records):
+    aps = []
+    for thr in np.arange(0.50, 1.00, 0.05):
+        aps.append(compute_ap50(pred_records, gt_records, iou_thr=float(thr)))
+    return float(np.mean(aps))
+
+
+# ============================================================
+# 10. EVALUATION OF SAA-DEFNET
+# ============================================================
+
+def evaluate_saa_defnet(models, test_records, max_images=None):
+    if max_images is not None:
+        eval_records = test_records[:max_images]
+    else:
+        eval_records = test_records
+
+    pred_records = []
+    sec_rows = []
+
+    for i, r in enumerate(tqdm(eval_records, desc="Evaluating SAA-DefNet")):
+        boxes, scores, labels, sec_report, image_security = infer_saa_defnet(
+            models,
+            image_path=r["image_path"],
+            altitude=r["altitude"],
+            use_tta=cfg.USE_TTA,
+            use_secure_view=cfg.USE_SECURE_VIEW,
+        )
+
+        pred_records.append({
+            "image_name": r["image_name"],
+            "altitude": r["altitude"],
+            "boxes": boxes,
+            "scores": scores,
+            "labels": labels,
+            "image_security": image_security,
+            "security_level": security_level(image_security),
+        })
+
+        for row in sec_report:
+            rr = dict(row)
+            rr["image_name"] = r["image_name"]
+            rr["altitude"] = r["altitude"]
+            sec_rows.append(rr)
+
+    rows = []
+
+    for alt in cfg.ALT_NAMES:
+        p_alt = [p for p in pred_records if p["altitude"] == alt]
+        g_alt = [g for g in eval_records if g["altitude"] == alt]
+
+        if len(g_alt) == 0:
+            continue
+
+        det = compute_detection_metrics(p_alt, g_alt, score_thr=cfg.EVAL_SCORE_THR, iou_thr=0.5)
+        ap50 = compute_ap50(p_alt, g_alt, iou_thr=0.5)
+        map5095 = compute_ap_range(p_alt, g_alt)
+
+        rows.append({
+            "Model": "SAA-DefNet",
+            "Altitude": alt,
+            "Precision": det["Precision"],
+            "Recall": det["Recall"],
+            "F1": det["F1"],
+            "mAP50": ap50,
+            "mAP50_95": map5095,
+            "TP": det["TP"],
+            "FP": det["FP"],
+            "FN": det["FN"],
+        })
+
+    det_all = compute_detection_metrics(pred_records, eval_records, score_thr=cfg.EVAL_SCORE_THR, iou_thr=0.5)
+    rows.append({
+        "Model": "SAA-DefNet",
+        "Altitude": "mean",
+        "Precision": det_all["Precision"],
+        "Recall": det_all["Recall"],
+        "F1": det_all["F1"],
+        "mAP50": compute_ap50(pred_records, eval_records, iou_thr=0.5),
+        "mAP50_95": compute_ap_range(pred_records, eval_records),
+        "TP": det_all["TP"],
+        "FP": det_all["FP"],
+        "FN": det_all["FN"],
+    })
+
+    results_df = pd.DataFrame(rows)
+    sec_df = pd.DataFrame(sec_rows)
+
+    img_sec_df = pd.DataFrame([{
+        "image_name": p["image_name"],
+        "altitude": p["altitude"],
+        "image_security": p["image_security"],
+        "security_level": p["security_level"],
+        "num_detections": len(p["scores"]),
+    } for p in pred_records])
+
+    results_df.to_csv(os.path.join(cfg.CSV_DIR, "saa_defnet_test_results.csv"), index=False)
+    sec_df.to_csv(os.path.join(cfg.CSV_DIR, "saa_defnet_detection_security.csv"), index=False)
+    img_sec_df.to_csv(os.path.join(cfg.CSV_DIR, "saa_defnet_image_security.csv"), index=False)
+
+    print("\n========== SAA-DefNet Test Results ==========")
+    display(results_df)
+
+    print("\n========== Image-Level Security Summary ==========")
+    if len(img_sec_df) > 0:
+        display(img_sec_df.groupby(["altitude", "security_level"]).size().reset_index(name="count"))
+        display(img_sec_df.groupby("altitude")["image_security"].agg(["mean", "std", "min", "max"]).reset_index())
+
+    return results_df, pred_records, img_sec_df, sec_df
+
+
+# ============================================================
+# 11. BASELINES AND ABLATION STUDY
+# ============================================================
+
+def train_baselines(global_dir, alt_dirs, alt_status):
+    project = os.path.join(cfg.RUNS_DIR, "baselines_ablation")
+    ensure_dir(project)
+
+    paths = {}
+
+    paths["YOLOv8_single"] = train_yolov8(
+        os.path.join(global_dir, "data.yaml"),
+        run_name="YOLOv8_single_baseline",
+        epochs=cfg.EPOCHS_BASELINE,
+        imgsz=cfg.IMGSZ,
+        batch=cfg.BATCH,
+        project=project,
+        extra_hyp={"mosaic": 0.70, "mixup": 0.08}
+    )
+
+    paths["global_model"] = train_yolov8(
+        os.path.join(global_dir, "data.yaml"),
+        run_name="global_model_ablation",
+        epochs=cfg.EPOCHS_BASELINE,
+        imgsz=cfg.IMGSZ,
+        batch=cfg.BATCH,
+        project=project,
+        extra_hyp={"mosaic": 0.75, "mixup": 0.10}
+    )
+
+    for alt in cfg.ALT_NAMES:
+        if alt_status[alt]["usable"]:
+            paths[f"expert_{alt}"] = train_yolov8(
+                os.path.join(alt_dirs[alt], "data.yaml"),
+                run_name=f"expert_{alt}_ablation",
+                epochs=cfg.EPOCHS_BASELINE,
+                imgsz=cfg.IMGSZ_HIGH_ALT if alt == "90m" else cfg.IMGSZ,
+                batch=cfg.BATCH,
+                project=project,
+                extra_hyp={"mosaic": 0.60, "mixup": 0.05}
+            )
+        else:
+            paths[f"expert_{alt}"] = None
+
+    with open(os.path.join(cfg.CSV_DIR, "baseline_ablation_paths.json"), "w", encoding="utf-8") as f:
+        json.dump(paths, f, indent=2)
+
+    return paths
+
+
+def infer_single_model(model, image_path):
+    return predict_one_model(model, image_path, cfg.IMGSZ, tta=False)
+
+
+def infer_global_plus_alt(models, image_path, altitude, use_security=False, use_tta=False, use_secure_view=False):
+    with Image.open(image_path) as im:
+        w, h = im.size
+
+    selected = []
+    if "global" in models:
+        selected.append("global")
+    if altitude in models:
+        selected.append(altitude)
+
+    if len(selected) == 0:
+        return (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+        )
+
+    boxes_list, scores_list, labels_list, weights = [], [], [], []
+
+    predictions_by_model = {}
+
+    for name in selected:
+        imgsz = cfg.IMGSZ_HIGH_ALT if name == "90m" else cfg.IMGSZ
+        b, s, l = predict_one_model(models[name], image_path, imgsz, tta=False)
+
+        predictions_by_model[name] = {
+            "boxes": b,
+            "scores": s,
+            "labels": l,
+            "boxes_tta": np.zeros((0, 4), dtype=np.float32),
+            "scores_tta": np.zeros((0,), dtype=np.float32),
+            "labels_tta": np.zeros((0,), dtype=np.int64),
+        }
+
+        if use_tta:
+            bt, st, lt = predict_one_model(models[name], image_path, imgsz, tta=True)
+            predictions_by_model[name]["boxes_tta"] = bt
+            predictions_by_model[name]["scores_tta"] = st
+            predictions_by_model[name]["labels_tta"] = lt
+
+    if use_secure_view:
+        secure_path = get_secure_view_path(image_path)
+        for name in selected:
+            imgsz = cfg.IMGSZ_HIGH_ALT if name == "90m" else cfg.IMGSZ
+            b, s, l = predict_one_model(models[name], secure_path, imgsz, tta=False)
+            predictions_by_model[f"{name}_secure_view"] = {
+                "boxes": b,
+                "scores": s * 0.92,
+                "labels": l,
+                "boxes_tta": np.zeros((0, 4), dtype=np.float32),
+                "scores_tta": np.zeros((0,), dtype=np.float32),
+                "labels_tta": np.zeros((0,), dtype=np.int64),
+            }
+
+    if use_security:
+        predictions_by_model, _ = apply_saa_security(image_path, predictions_by_model)
+    else:
+        for name in predictions_by_model:
+            predictions_by_model[name]["secure_scores"] = predictions_by_model[name]["scores"]
+
+    for name, pred in predictions_by_model.items():
+        if len(pred["boxes"]) > 0:
+            boxes_list.append(normalize_boxes_for_wbf(pred["boxes"], w, h))
+            scores_list.append(pred["secure_scores"].tolist())
+            labels_list.append(pred["labels"].tolist())
+
+            if name == "global":
+                weights.append(1.5)
+            elif name == altitude:
+                weights.append(2.0)
+            elif "secure_view" in name:
+                weights.append(0.8)
+            else:
+                weights.append(1.0)
+
+        if use_tta and len(pred.get("boxes_tta", [])) > 0:
+            boxes_list.append(normalize_boxes_for_wbf(pred["boxes_tta"], w, h))
+            scores_list.append(pred["scores_tta"].tolist())
+            labels_list.append(pred["labels_tta"].tolist())
+            weights.append(0.7)
+
+    if len(boxes_list) == 0:
+        return (
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+        )
+
+    return run_wbf(boxes_list, scores_list, labels_list, weights, w, h)
+
+
+def evaluate_model_variant(name, infer_func, test_records):
+    pred_records = []
+
+    for r in tqdm(test_records, desc=f"Eval {name}"):
+        b, s, l = infer_func(r)
+        pred_records.append({
+            "image_name": r["image_name"],
+            "altitude": r["altitude"],
+            "boxes": b,
+            "scores": s,
+            "labels": l,
+        })
+
+    det = compute_detection_metrics(pred_records, test_records, score_thr=cfg.EVAL_SCORE_THR, iou_thr=0.5)
+    ap50 = compute_ap50(pred_records, test_records, iou_thr=0.5)
+    map5095 = compute_ap_range(pred_records, test_records)
+
+    return {
+        "Model": name,
+        "Precision": det["Precision"],
+        "Recall": det["Recall"],
+        "F1": det["F1"],
+        "mAP50": ap50,
+        "mAP50_95": map5095,
+        "TP": det["TP"],
+        "FP": det["FP"],
+        "FN": det["FN"],
+    }
+
+
+def run_ablation_suite(test_records, baseline_paths, saa_paths):
+    rows = []
+
+    # Single YOLOv8 baseline
+    single = YOLO(baseline_paths["YOLOv8_single"])
+
+    rows.append(evaluate_model_variant(
+        "YOLOv8 single global",
+        lambda r: infer_single_model(single, r["image_path"]),
+        test_records
+    ))
+
+    # Global + altitude models
+    gp_models = {}
+
+    if baseline_paths.get("global_model") and os.path.exists(baseline_paths["global_model"]):
+        gp_models["global"] = YOLO(baseline_paths["global_model"])
+
+    for alt in cfg.ALT_NAMES:
+        p = baseline_paths.get(f"expert_{alt}")
+        if p is not None and os.path.exists(p):
+            gp_models[alt] = YOLO(p)
+
+    rows.append(evaluate_model_variant(
+        "Global + altitude experts",
+        lambda r: infer_global_plus_alt(
+            gp_models,
+            r["image_path"],
+            r["altitude"],
+            use_security=False,
+            use_tta=False,
+            use_secure_view=False
+        ),
+        test_records
+    ))
+
+    rows.append(evaluate_model_variant(
+        "No security, with TTA",
+        lambda r: infer_global_plus_alt(
+            gp_models,
+            r["image_path"],
+            r["altitude"],
+            use_security=False,
+            use_tta=True,
+            use_secure_view=False
+        ),
+        test_records
+    ))
+
+    rows.append(evaluate_model_variant(
+        "With secure view, no security score",
+        lambda r: infer_global_plus_alt(
+            gp_models,
+            r["image_path"],
+            r["altitude"],
+            use_security=False,
+            use_tta=True,
+            use_secure_view=True
+        ),
+        test_records
+    ))
+
+    rows.append(evaluate_model_variant(
+        "Security score without secure view",
+        lambda r: infer_global_plus_alt(
+            gp_models,
+            r["image_path"],
+            r["altitude"],
+            use_security=True,
+            use_tta=True,
+            use_secure_view=False
+        ),
+        test_records
+    ))
+
+    # Full SAA-DefNet
+    #saa_models = load_models(saa_paths)
+
+    #rows.append(evaluate_model_variant(
+    #    "Full SAA-DefNet",
+    #    lambda r: infer_saa_defnet(
+    #        saa_models,
+    #        r["image_path"],
+    #        r["altitude"],
+    #        use_tta=True,
+    #        use_secure_view=True
+    #    )[:3],
+    #    test_records
+    #))
+
+    df = pd.DataFrame(rows)
+    df["Delta_mAP50_vs_YOLOv8"] = df["mAP50"] - float(df.loc[df["Model"] == "YOLOv8 single global", "mAP50"].iloc[0])
+    df["Delta_F1_vs_YOLOv8"] = df["F1"] - float(df.loc[df["Model"] == "YOLOv8 single global", "F1"].iloc[0])
+
+    df.to_csv(os.path.join(cfg.CSV_DIR, "saa_defnet_ablation_results.csv"), index=False)
+
+    print("\n========== Baseline and Ablation Results ==========")
+    display(df)
+
+    return df
+
+
+# ============================================================
+# 12. PLOTS DISPLAYED ON SCREEN
+# ============================================================
+
+def plot_results_bar(df, x_col, y_col, title):
+    plt.figure(figsize=(11, 5))
+    plt.bar(df[x_col].astype(str), df[y_col].astype(float))
+    plt.xticks(rotation=35, ha="right")
+    plt.title(title)
+    plt.ylabel(y_col)
+    plt.grid(axis="y", alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_altitude_results(results_df):
+    d = results_df[results_df["Altitude"].isin(cfg.ALT_NAMES + ["mean"])].copy()
+    order = cfg.ALT_NAMES + ["mean"]
+    d["Altitude"] = pd.Categorical(d["Altitude"], categories=order, ordered=True)
+    d = d.sort_values("Altitude")
+
+    plt.figure(figsize=(8, 4))
+    plt.plot(d["Altitude"].astype(str), d["mAP50"].astype(float), marker="o")
+    plt.title("SAA-DefNet mAP50 across UAV altitudes")
+    plt.xlabel("Altitude")
+    plt.ylabel("mAP50")
+    plt.grid(alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+    plt.figure(figsize=(8, 4))
+    plt.plot(d["Altitude"].astype(str), d["F1"].astype(float), marker="o")
+    plt.title("SAA-DefNet F1-score across UAV altitudes")
+    plt.xlabel("Altitude")
+    plt.ylabel("F1-score")
+    plt.grid(alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_security_distribution(img_sec_df):
+    if img_sec_df is None or len(img_sec_df) == 0:
+        return
+
+    plt.figure(figsize=(8, 4))
+    plt.hist(img_sec_df["image_security"].astype(float), bins=20)
+    plt.title("Image-level security score distribution")
+    plt.xlabel("Security score")
+    plt.ylabel("Number of images")
+    plt.grid(axis="y", alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+    d = img_sec_df.groupby("altitude", as_index=False)["image_security"].mean()
+    plt.figure(figsize=(6, 4))
+    plt.bar(d["altitude"].astype(str), d["image_security"].astype(float))
+    plt.title("Mean security score by altitude")
+    plt.xlabel("Altitude")
+    plt.ylabel("Mean image security")
+    plt.grid(axis="y", alpha=0.25)
+    plt.tight_layout()
+    plt.show()
+
+
+def visualize_predictions(models, test_records, n=4):
+    samples = random.sample(test_records, min(n, len(test_records)))
+
+    for r in samples:
+        b, s, l, sec_report, img_sec = infer_saa_defnet(
+            models,
+            r["image_path"],
+            r["altitude"],
+            use_tta=cfg.USE_TTA,
+            use_secure_view=cfg.USE_SECURE_VIEW
+        )
+
+        img = cv2.imread(r["image_path"])
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+        # Draw GT in green
+        for obj in r["objects"]:
+            x1, y1, x2, y2 = map(int, obj["bbox"])
+            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        # Draw predictions in red
+        for box, score in zip(b, s):
+            if score < cfg.EVAL_SCORE_THR:
+                continue
+            x1, y1, x2, y2 = map(int, box)
+            cv2.rectangle(img, (x1, y1), (x2, y2), (255, 0, 0), 2)
+            cv2.putText(
+                img,
+                f"{score:.2f}",
+                (x1, max(10, y1 - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 0, 0),
+                1,
+            )
+
+        plt.figure(figsize=(10, 7))
+        plt.imshow(img)
+        plt.axis("off")
+        plt.title(
+            f"{r['image_name']} | Altitude: {r['altitude']} | Security: {img_sec:.3f}\n"
+            f"Green=GT, Red=Prediction"
+        )
+        plt.tight_layout()
+        plt.show()
+# ============================================================
+# MAIN RUNNER
+# ============================================================
+
+def main():
+    print("\n============================================================")
+    print("SAA-DefNet: Secure Altitude-Aware Adversarial Defense Network")
+    print("============================================================")
+
+    print("\n[STEP 1] Preparing EVD4UAV dataset...")
+    train_records, val_records, test_records, global_dir, alt_dirs, alt_status, used_altitude_fallback = prepare_all_datasets()
+
+    print("\n[STEP 2] Training SAA-DefNet experts...")
+    saa_paths = train_saa_defnet(global_dir, alt_dirs, alt_status)
+
+    print("\n[STEP 3] Loading trained SAA-DefNet models...")
+    saa_models = load_models(saa_paths)
+
+    if "global" not in saa_models:
+        raise RuntimeError("Global expert was not loaded. Training may have failed.")
+
+    print("\n[STEP 4] Evaluating full SAA-DefNet...")
+    saa_results_df, saa_preds, img_sec_df, det_sec_df = evaluate_saa_defnet(
+        saa_models,
+        test_records,
+        max_images=None
+    )
+
+    print("\n[STEP 5] Showing SAA-DefNet plots...")
+    plot_altitude_results(saa_results_df)
+    plot_security_distribution(img_sec_df)
+
+    print("\n[STEP 6] Training baselines and ablation models...")
+    baseline_paths = train_baselines(global_dir, alt_dirs, alt_status)
+
+    print("\n[STEP 7] Running ablation study...")
+    ablation_df = run_ablation_suite(test_records, baseline_paths, saa_paths)
+
+    print("\n[STEP 8] Showing ablation plots...")
+    plot_results_bar(ablation_df, "Model", "mAP50", "Baseline and Ablation Comparison: mAP50")
+    plot_results_bar(ablation_df, "Model", "F1", "Baseline and Ablation Comparison: F1-score")
+    plot_results_bar(ablation_df, "Model", "Delta_mAP50_vs_YOLOv8", "mAP50 Improvement over YOLOv8 Single Global")
+
+    print("\n[STEP 9] Visualizing predictions...")
+    visualize_predictions(saa_models, test_records, n=6)
+
+    summary = {
+        "model_name": "SAA-DefNet",
+        "full_name": "Secure Altitude-Aware Adversarial Defense Network",
+        "dataset": "EVD4UAV",
+        "task": "UAV vehicle detection under altitude variation and adversarial conditions",
+        "special_issue_topic": "Adversarial attack-resistant models for LITS",
+        "used_altitude_fallback": used_altitude_fallback,
+        "altitude_status": alt_status,
+        "paths": {
+            "workdir": cfg.WORKDIR,
+            "results": cfg.CSV_DIR,
+            "plots": cfg.PLOTS_DIR,
+            "runs": cfg.RUNS_DIR,
+        },
+        "security_modules": [
+            "secure image enhancement branch",
+            "cross-expert consistency verification",
+            "TTA consistency verification",
+            "ROI adversarial anomaly scoring",
+            "security-aware score calibration",
+            "weighted box fusion",
+        ],
+    }
+
+    with open(os.path.join(cfg.CSV_DIR, "saa_defnet_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    print("\n============================================================")
+    print("FINISHED")
+    print("============================================================")
+    print(f"Results folder: {cfg.CSV_DIR}")
+    print(f"Runs folder: {cfg.RUNS_DIR}")
+    print(f"Plots folder: {cfg.PLOTS_DIR}")
+
+    print("\nFinal SAA-DefNet Results:")
+    display(saa_results_df)
+
+    print("\nFinal Ablation Results:")
+    display(ablation_df)
+
+    return saa_results_df, ablation_df, img_sec_df, det_sec_df, saa_models, test_records
+
+
+saa_results_df, ablation_df, img_sec_df, det_sec_df, saa_models, test_records = main()
